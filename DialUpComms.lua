@@ -1,5 +1,5 @@
 local MAJOR = 'DialUpComms';
-local MINOR = 10;
+local MINOR = 11;
 
 local DialUpComms = LibStub:NewLibrary(MAJOR, MINOR);
 if not DialUpComms then return; end;
@@ -137,9 +137,13 @@ function DialUpComms.OnMessageSent(prefix, channel, response, message)
     if response and response ~= Enum.SendAddonMessageResult.Success then
         return;
     end;
-    local limitType = DialUpComms.sharedLimits[channel] or channel or 'GROUP';
+    channel = channel and string.upper(channel) or 'GROUP';
+    local limitType = DialUpComms.sharedLimits[channel] or channel;
     local cdTable = DialUpComms.channelCooldowns[limitType];
-    --if not cdTable then return; end; --no cd for this channel?
+    if not cdTable then
+        debugPrint('no cdtTable found for', channel);
+        return;
+    end;
     local now = GetTime();
     cdTable[cdTable.index] = now;
     cdTable.index = cdTable.index + 1;
@@ -704,8 +708,8 @@ end;
 ---@param callbackArgument any
 ---@param statusCallback function | nil
 function DialUpComms:SendCommMessage(prefix, message, channel, target, priority, callbackFunction, callbackArgument, statusCallback)
-    priority = priority or 'NORMAL';
-
+    priority = priority and string.upper(priority) or 'NORMAL';
+    channel = channel and string.upper(channel);
     --if channel == 'WHISPER' and DialUpComms.CanSendToTargetViaBNET(target) then
     --channel = 'BNET';
     --end;
