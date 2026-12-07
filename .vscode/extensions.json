@@ -1,0 +1,10 @@
+{
+  "recommendations": [
+    "sumneko.lua",
+    "TradeSkillMaster.wowlua-ls"
+  ],
+  "unwantedRecommendations": [
+    "JohnnyMorganz.stylua",
+    "rog2.luacheck"
+  ]
+}
