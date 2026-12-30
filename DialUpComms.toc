@@ -3,5 +3,6 @@
 ## Notes: Yet another Comms lib
 ## Author: Potat0nerd
 ## Version: 1.0.0
+## Dependencies: LibStub
 
 DialUpComms.xml

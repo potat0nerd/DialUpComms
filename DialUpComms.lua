@@ -1,5 +1,5 @@
 local MAJOR = 'DialUpComms';
-local MINOR = 12;
+local MINOR = 16;
 
 ---@alias DialUpComms.CallbackArgument string|number|boolean|table|function|nil
 
@@ -28,6 +28,11 @@ local MINOR = 12;
 ---@field totalAmountOfBytesToSend number?
 ---@field attempts number?
 
+---@class DialUpComms.Queue
+---@field first number
+---@field last number
+---@field [number] DialUpComms.QueuedMessage
+
 ---@class DialUpComms.IncomingPackage
 ---@field parts number
 ---@field prefix string
@@ -48,11 +53,10 @@ local MINOR = 12;
 ---@field target string?
 ---@field channel string
 ---@field prefix string
----@field startTime number
+---@field sentParts number
 ---@field confirmedReceivers table<string, number>
 ---@field parts number
 ---@field statusCallback function?
----@field lastActivity number?
 ---@field resendTimes table<number, number>?
 ---@field message string?
 ---@field priority string
@@ -62,6 +66,7 @@ local MINOR = 12;
 ---@class DialUpComms
 ---@field IncomingPackages table<string, DialUpComms.IncomingPackage>
 ---@field OutgoingPackages table<string, DialUpComms.OutgoingPackage>
+---@field messageExpiry table<string, number>
 ---@field internallyRegisteredPrefixes table<string, function[]>
 ---@field NameToBnetGameID table<string, number>
 ---@field BnetGameIDToName table<string|number, string>
@@ -85,8 +90,9 @@ local MINOR = 12;
 ---@field retryTimes table<string, number>
 ---@field commLimits table<string, DialUpComms.ChannelLimits>
 ---@field sharedLimits table<string, string>
----@field queues table<string, table<string, DialUpComms.QueuedMessage[]>>
----@field timers table<string, FunctionContainer?>
+---@field queues table<string, table<string, DialUpComms.Queue>>
+---@field queueTimer FunctionContainer?
+---@field timers table<string, FunctionContainer>? From older embedded copies
 ---@field strchar table<number, string>
 ---@field strbyte table<string, number>
 ---@field PlayerNameFull string?
@@ -94,19 +100,27 @@ local MINOR = 12;
 ---@field CommsAreHooked boolean?
 ---@field Eventframe Frame
 
----@type DialUpComms?
-local DialUpComms = LibStub:NewLibrary(MAJOR, MINOR);
-if not DialUpComms then return; end;
+---@type DialUpComms?, number?
+local DialUpComms, oldMinor = LibStub:NewLibrary(MAJOR, MINOR);
+if DialUpComms == nil then return; end;
 DialUpComms.Prefix = 'DUC';
 
 --these are nil on first load, but have to survive library upgrades
 ---@diagnostic disable: redundant-or
 DialUpComms.IncomingPackages = DialUpComms.IncomingPackages or {};
 DialUpComms.OutgoingPackages = DialUpComms.OutgoingPackages or {};
+DialUpComms.messageExpiry = DialUpComms.messageExpiry or {};
 DialUpComms.internallyRegisteredPrefixes = DialUpComms.internallyRegisteredPrefixes or {};
 DialUpComms.NameToBnetGameID = DialUpComms.NameToBnetGameID or {};
 DialUpComms.BnetGameIDToName = DialUpComms.BnetGameIDToName or {};
 ---@diagnostic enable: redundant-or
+
+--Earlier embedded copies tracked outgoing messages without recording a sent count.
+if oldMinor ~= nil and oldMinor < 14 then
+    for _, package in pairs(DialUpComms.OutgoingPackages) do
+        package.sentParts = package.parts;
+    end;
+end;
 
 DialUpComms.queueTypes = {
     'URGENT',
@@ -216,7 +230,7 @@ local function registerPrefixes()
     for channel, channelLimits in pairs(DialUpComms.commLimits) do
         DialUpComms.channelCooldowns[channel] = {index = 1,};
         highestBudget = max(highestBudget, channelLimits.total.budget);
-        if channelLimits.prefix then
+        if channelLimits.prefix ~= nil then
             local channelBudget = channelLimits.total.budget;
             local channelReset = channelLimits.total.reset;
 
@@ -254,18 +268,19 @@ end;
 ---@param response number?
 ---@param message string?
 function DialUpComms.OnMessageSent(prefix, channel, response, message)
-    if response and response ~= Enum.SendAddonMessageResult.Success then return; end;
+    if response ~= nil and response ~= Enum.SendAddonMessageResult.Success then return; end;
     channel = channel and string.upper(channel) or 'GROUP';
     local limitType = DialUpComms.sharedLimits[channel] or channel;
     local cdTable = DialUpComms.channelCooldowns[limitType];
-    if not cdTable then
-        debugPrint('no cdtTable found for', channel);
+    local limits = DialUpComms.commLimits[limitType];
+    if cdTable == nil or limits == nil then
+        debugPrint('No comm limits found for', channel);
         return;
     end;
     local now = GetTime();
     cdTable[cdTable.index] = now;
     cdTable.index = cdTable.index + 1;
-    if cdTable.index > DialUpComms.commLimits[limitType].total.budget then cdTable.index = 1; end;
+    if cdTable.index > limits.total.budget then cdTable.index = 1; end;
 
     local globalCDTable = DialUpComms.channelCooldowns['GLOBAL'];
     local globalIndex = globalCDTable.index;
@@ -300,7 +315,7 @@ function DialUpComms.HookAddonMessages()
     ]]
     --
 
-    if not DialUpComms.CommsAreHooked then
+    if DialUpComms.CommsAreHooked ~= true then
         ---@param prefix string
         ---@param message string
         ---@param channel string?
@@ -342,8 +357,10 @@ end;
 function DialUpComms.doesMessageExistInQueue(message, channel, target)
     channel = DialUpComms.sharedLimits[channel] or channel;
     for _, queueTable in pairs(DialUpComms.queues) do
-        for _, queuedMessageInfo in ipairs(queueTable[channel]) do
-            if not target or target == queuedMessageInfo.target then
+        local queue = queueTable[channel];
+        for i = queue.first, queue.last do
+            local queuedMessageInfo = queue[i];
+            if target == nil or target == queuedMessageInfo.target then
                 if message == queuedMessageInfo.message then return true; end;
             end;
         end;
@@ -351,18 +368,57 @@ function DialUpComms.doesMessageExistInQueue(message, channel, target)
     return false;
 end;
 
+--The event fires during Activating, before InChatMessagingLockdown() turns true.
+--There is no second event when the restriction becomes Active.
+---@return boolean
+local function isChatRestricted()
+    return C_RestrictedActions.GetAddOnRestrictionState(Enum.AddOnRestrictionType.Chat) ~= Enum.AddOnRestrictionState.Inactive;
+end;
+
 function DialUpComms.OnLogin()
+    --The realm may be unavailable until PLAYER_ENTERING_WORLD.
+    local realm = GetNormalizedRealmName();
+    local playerName = GetUnitName('player', true);
+    if realm == nil or playerName == nil then return; end;
     DialUpComms.Eventframe:UnregisterEvent('PLAYER_ENTERING_WORLD');
-    DialUpComms.CurrentRealm = GetNormalizedRealmName(); --not available instantly on login
-    DialUpComms.PlayerNameFull = string.format('%s-%s', GetUnitName('player', true), DialUpComms.CurrentRealm);
+    DialUpComms.CurrentRealm = realm;
+    DialUpComms.PlayerNameFull = string.format('%s-%s', playerName, realm);
 
     --don't hook until we've ensured that we're up to date
-    DialUpComms.ChatIsRestricted = C_ChatInfo.InChatMessagingLockdown();
+    DialUpComms.ChatIsRestricted = isChatRestricted();
     DialUpComms.HookAddonMessages();
 
-    for queueType in pairs(DialUpComms.commLimits) do
-        DialUpComms.UpdateQueueState(queueType);
+    DialUpComms.UpdateQueueState();
+end;
+
+--Short names refer to the local realm. Use the same identity for Battle.net and whisper replies.
+---@param name string
+---@return string
+local function characterKey(name)
+    if string.find(name, '-', 1, true) == nil then
+        name = name .. '-' .. (DialUpComms.CurrentRealm or '');
     end;
+    local normalized = string.gsub(name, '%s', '');
+    return string.lower(normalized);
+end;
+
+--A single timer also covers late replies to messages whose payload we no longer need.
+local function expireMessages()
+    local now = GetTime();
+    local allowed = DialUpComms.AddonCommsCurrentlyAllowed();
+    for id, expires in pairs(DialUpComms.messageExpiry) do
+        if expires <= now and (allowed or DialUpComms.OutgoingPackages[id] == nil) then
+            DialUpComms.DropPackage(id);
+            DialUpComms.messageExpiry[id] = nil;
+        end;
+    end;
+    if next(DialUpComms.messageExpiry) ~= nil then C_Timer.After(DialUpComms.RetryInterval, expireMessages); end;
+end;
+
+---@param id string
+local function refreshExpiry(id)
+    if next(DialUpComms.messageExpiry) == nil then C_Timer.After(DialUpComms.RetryInterval, expireMessages); end;
+    DialUpComms.messageExpiry[id] = GetTime() + DialUpComms.RetryInterval * (DialUpComms.Retries + 1);
 end;
 
 ---@param self Frame
@@ -374,22 +430,22 @@ end;
 local function onEvent(self, event, prefix, message, channel, sender)
     if event == 'CHAT_MSG_ADDON' or event == 'BN_CHAT_MSG_ADDON' then
         local prefixType = prefixTypes[prefix];
-        if not prefixType then return; end;
+        if prefixType == nil then return; end;
         if prefixType == 'HEADER' then
             local messageID = string.sub(message, 1, DialUpComms.MessageIdLength);
             local numParts = string.sub(message, DialUpComms.MessageIdLength + 1, DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength);
             local prefixStart = DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength + 1;
             local separator = string.find(message, ':', prefixStart, true);
-            if not separator then --malformed
+            if separator == nil then --malformed
                 return;
             end;
             local realPrefix = string.sub(message, prefixStart, separator - 1);
-            if not DialUpComms.internallyRegisteredPrefixes[realPrefix] then return; end;
+            if DialUpComms.internallyRegisteredPrefixes[realPrefix] == nil then return; end;
             local firstMessagePart = string.sub(message, DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength + #realPrefix + 2, #message);
             if event == 'BN_CHAT_MSG_ADDON' then
                 --need to provide name as it isn't available via C_BattleNet.GetGameAccountInfoByID when 'show as offline' is enabled
                 local nameEnd = string.find(firstMessagePart, ':', 1, true);
-                if not nameEnd then --malformed
+                if nameEnd == nil then --malformed
                     return;
                 end;
                 local fullName = string.sub(firstMessagePart, 1, nameEnd - 1);
@@ -401,42 +457,45 @@ local function onEvent(self, event, prefix, message, channel, sender)
             DialUpComms.PrepIncomingPackage(realPrefix, DialUpComms:DecodeNumber(numParts), messageID, sender, channel);
             DialUpComms.AddNewPart(messageID, 1, firstMessagePart, sender);
         elseif prefixType == 'RESPONSE' then
+            if #message ~= DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength then return; end;
             if event == 'BN_CHAT_MSG_ADDON' then
                 sender = DialUpComms.BnetGameIDToName[sender];
-                if not sender then --we have not interacted with this person yet
+                if sender == nil then --we have not interacted with this person yet
                     return;
                 end;
             end;
             local messageID = string.sub(message, 1, DialUpComms.MessageIdLength);
             local packetInfo = DialUpComms.OutgoingPackages[messageID];
-            if not packetInfo then return; end;
+            if packetInfo == nil or packetInfo.sentParts == 0 then return; end;
+            local direct = packetInfo.channel == 'WHISPER' or packetInfo.channel == 'BNET';
+            if direct and (packetInfo.target == nil or characterKey(sender) ~= characterKey(packetInfo.target)) then return; end;
             local numPartsCollected = DialUpComms:DecodeNumber(string.sub(message, DialUpComms.MessageIdLength + 1, DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength));
+            if numPartsCollected > packetInfo.sentParts then return; end;
+            local previous = packetInfo.confirmedReceivers[sender];
+            if previous ~= nil and previous > numPartsCollected then return; end;
             local now = GetTime();
-            packetInfo.lastActivity = now;
+            if packetInfo.sentParts == packetInfo.parts then refreshExpiry(messageID); end;
             packetInfo.confirmedReceivers[sender] = numPartsCollected;
-            if packetInfo.statusCallback then securecallfunction(packetInfo.statusCallback, packetInfo.confirmedReceivers, packetInfo.parts); end;
+            if packetInfo.statusCallback ~= nil then securecallfunction(packetInfo.statusCallback, packetInfo.confirmedReceivers, packetInfo.parts); end;
             local partsTotal = packetInfo.parts;
-            if
-                numPartsCollected > 0 --initial response
-            and numPartsCollected < partsTotal
-            then
+            if numPartsCollected > 0 and numPartsCollected < packetInfo.sentParts then
                 local partToResend = numPartsCollected + 1;
                 local messageToResend = packetInfo.partTable[partToResend];
                 local resendTimes = packetInfo.resendTimes or {};
                 packetInfo.resendTimes = resendTimes;
                 local lastResend = resendTimes[partToResend];
-                if lastResend and now - lastResend < DialUpComms.ResendCooldown then return; end;
+                if lastResend ~= nil and now - lastResend < DialUpComms.ResendCooldown then return; end;
                 if DialUpComms.doesMessageExistInQueue(messageToResend, packetInfo.channel, packetInfo.target) then return; end;
                 resendTimes[partToResend] = now;
-                DialUpComms:SendOrQueueMessage(packetInfo.prefix, messageToResend, packetInfo.channel, packetInfo.target, 'ALERT');
+                DialUpComms:SendOrQueueMessage(DialUpComms.Prefix, messageToResend, packetInfo.channel, packetInfo.target, 'ALERT');
             end;
             --other channels have an unknown amount of receivers, those are cleared by the timeout instead
-            if numPartsCollected ~= partsTotal or (packetInfo.channel ~= 'WHISPER' and packetInfo.channel ~= 'BNET') then return; end;
-            DialUpComms.OutgoingPackages[messageID] = nil;
+            if numPartsCollected ~= partsTotal or not direct then return; end;
+            DialUpComms.DropPackage(messageID);
         else
             if event == 'BN_CHAT_MSG_ADDON' then
                 sender = DialUpComms.BnetGameIDToName[sender];
-                if not sender then --we have not interacted with this person yet
+                if sender == nil then --we have not interacted with this person yet
                     return;
                 end;
             end;
@@ -449,20 +508,49 @@ local function onEvent(self, event, prefix, message, channel, sender)
     elseif event == 'PLAYER_ENTERING_WORLD' then
         DialUpComms.OnLogin();
     elseif event == 'ADDON_RESTRICTION_STATE_CHANGED' then
-        local newState = C_ChatInfo.InChatMessagingLockdown();
+        local newState = isChatRestricted();
         if DialUpComms.ChatIsRestricted == newState then return; end;
         DialUpComms.ChatIsRestricted = newState;
-        if DialUpComms.ChatIsRestricted then
-            debugPrint('Chat restriction is now enforced');
-            return;
-        end;
-        debugPrint('Chat restriction is now cleared');
-        for queueType in pairs(DialUpComms.commLimits) do
-            DialUpComms.UpdateQueueState(queueType);
-        end;
+        debugPrint('Chat restriction changed', newState);
+        DialUpComms.UpdateQueueState();
     else
         error('DComms BAD EVENT WEEWOO');
     end;
+end;
+
+--Responses use somebody else's ID. Remove just the matching side of the
+--transfer and compact each affected queue once, preserving FIFO order.
+---@param channel string
+---@param id string
+---@param target string?
+---@param responses boolean
+local function removeQueuedParts(channel, id, target, responses)
+    local changed = false;
+    for _, queueTable in pairs(DialUpComms.queues) do
+        local queue = queueTable[channel];
+        local write = queue.first;
+        for i = queue.first, queue.last do
+            local queued = queue[i];
+            if (queued.prefix == DialUpComms.ResponsePrefix) == responses and queued.target == target
+                and string.sub(queued.message, 1, DialUpComms.MessageIdLength) == id then
+                changed = true;
+            else
+                if write ~= i then queue[write] = queued; end;
+                write = write + 1;
+            end;
+        end;
+        for i = write, queue.last do queue[i] = nil; end;
+        queue.last = write - 1;
+        if queue.last < queue.first then queue.first, queue.last = 1, 0; end;
+    end;
+    if changed then DialUpComms.ScheduleUpdate(); end;
+end;
+
+---@param packet DialUpComms.IncomingPackage
+local function discardIncomingPackage(packet)
+    if packet.retryTicker ~= nil then packet.retryTicker:Cancel(); end;
+    DialUpComms.IncomingPackages[packet.key] = nil;
+    removeQueuedParts('WHISPER', packet.id, packet.sender, true);
 end;
 
 ---@param packet DialUpComms.IncomingPackage
@@ -490,6 +578,7 @@ function DialUpComms.SendResponsePacket(packet)
     local fullMessage = string.format('%s%s', id, partsCollectedEncoded);
 
     if DialUpComms.doesMessageExistInQueue(fullMessage, channel, packet.sender) then return; end;
+    if packet.parts > 1 and partsCollected > 0 then removeQueuedParts('WHISPER', packet.id, packet.sender, true); end;
     DialUpComms:SendOrQueueMessage(DialUpComms.ResponsePrefix, fullMessage, channel, packet.sender, prio);
 end;
 
@@ -498,7 +587,7 @@ end;
 function DialUpComms.GetFirstMissingPiece(pack)
     local partsTable = pack.partTable;
     for i = 1, pack.parts do
-        if not partsTable[i] then return i; end;
+        if partsTable[i] == nil then return i; end;
     end;
 end;
 
@@ -507,21 +596,20 @@ end;
 ---@param message string
 ---@param sender string
 function DialUpComms.AddNewPart(ID, partNumber, message, sender)
-    assert(sender);
     local key = string.format('%s%s', sender, ID);
     local pack = DialUpComms.IncomingPackages[key];
-    if not pack then return; end;
+    if pack == nil then return; end;
     if partNumber < 1 or partNumber > pack.parts then --malformed
         return;
     end;
-    if pack.partTable[partNumber] then --resent for someone else
+    if pack.partTable[partNumber] ~= nil then --resent for someone else
         return;
     end;
     pack.partTable[partNumber] = message;
     pack.lastPartTime = GetTime();
 
     --'#' is unreliable while there are missing pieces
-    if not pack.partTable[pack.parts] then
+    if pack.partTable[pack.parts] == nil then
         if pack.requestedPart == partNumber then --transfer had stalled, keep going instead of waiting for the next retry
             pack.requestedPart = DialUpComms.GetFirstMissingPiece(pack);
             DialUpComms.SendResponsePacket(pack);
@@ -529,17 +617,19 @@ function DialUpComms.AddNewPart(ID, partNumber, message, sender)
         return;
     end;
     local firstMissingPiece = DialUpComms.GetFirstMissingPiece(pack);
-    if firstMissingPiece then
+    if firstMissingPiece ~= nil then
         DialUpComms.SendResponsePacket(pack);
         return;
     end;
     DialUpComms.IncomingPackages[key] = nil;
     local fullMessage = table.concat(pack.partTable);
-    if pack.retryTicker then pack.retryTicker:Cancel(); end;
+    if pack.retryTicker ~= nil then pack.retryTicker:Cancel(); end;
     DialUpComms.SendResponsePacket(pack);
 
-    for _, func in ipairs(DialUpComms.internallyRegisteredPrefixes[pack.prefix]) do
-        securecallfunction(func, pack.prefix, fullMessage, pack.channel, pack.sender);
+    local callbacks = DialUpComms.internallyRegisteredPrefixes[pack.prefix];
+    if callbacks == nil then return; end;
+    for i = 1, #callbacks do
+        securecallfunction(callbacks[i], pack.prefix, fullMessage, pack.channel, pack.sender);
     end;
     if pack.parts > 1 then debugPrint('Packet from', pack.sender, 'channel', pack.channel, 'completed. length:', #fullMessage); end;
 end;
@@ -566,23 +656,22 @@ function DialUpComms.PrepIncomingPackage(prefix, parts, ID, sender, channel)
         retriesLeft = DialUpComms.Retries,
     };
     local oldPack = DialUpComms.IncomingPackages[pack.key];
-    if oldPack and oldPack.retryTicker then oldPack.retryTicker:Cancel(); end;
+    if oldPack ~= nil then discardIncomingPackage(oldPack); end;
     DialUpComms.IncomingPackages[pack.key] = pack;
     if pack.parts == 1 then return; end;
     DialUpComms.SendResponsePacket(pack);
     pack.retryTicker = C_Timer.NewTicker(DialUpComms.RetryInterval, function()
         if not DialUpComms.AddonCommsCurrentlyAllowed() then return; end;
-        if not DialUpComms.GetFirstMissingPiece(pack) then
+        if DialUpComms.GetFirstMissingPiece(pack) == nil then
             pack.retryTicker:Cancel();
             return;
         end;
-        if pack.lastPartTime and GetTime() - pack.lastPartTime < DialUpComms.RetryInterval then --still making progress
+        if pack.lastPartTime ~= nil and GetTime() - pack.lastPartTime < DialUpComms.RetryInterval then --still making progress
             pack.retriesLeft = DialUpComms.Retries;
             return;
         end;
         if pack.retriesLeft < 1 then
-            pack.retryTicker:Cancel();
-            DialUpComms.IncomingPackages[pack.key] = nil;
+            discardIncomingPackage(pack);
             return;
         end;
         pack.retriesLeft = pack.retriesLeft - 1;
@@ -598,9 +687,11 @@ end;
 function DialUpComms.getGlobalCDForChannel(channel)
     local limitType = DialUpComms.sharedLimits[channel] or channel;
     local cdTable = DialUpComms.channelCooldowns[limitType];
+    local limits = DialUpComms.commLimits[limitType];
+    if cdTable == nil or limits == nil then error('Invalid channel: ' .. channel); end;
     local totalIndex = cdTable.index;
     local totalCooldown = cdTable[totalIndex] or 0;
-    local totalReset = DialUpComms.commLimits[limitType].total.reset;
+    local totalReset = limits.total.reset;
     return max(totalCooldown + totalReset + DialUpComms.LatencyBuffer, DialUpComms.retryTimes[limitType] or 0);
 end;
 
@@ -620,7 +711,7 @@ function DialUpComms.canSendMessageInChannel(channel)
     local cd = DialUpComms.getGlobalCDForChannel(channel);
     local globalCD = DialUpComms.getGlobalCD();
     local now = GetTime();
-    return cd < now and globalCD < now;
+    return cd <= now and globalCD <= now;
 end;
 
 ---@param channel string
@@ -651,26 +742,22 @@ end;
 ---@param channel string
 ---@return number
 function DialUpComms.getMaxMessageLengthForChannel(channel)
-    channel = DialUpComms.sharedLimits[channel] or channel;
-    return DialUpComms.commLimits[channel].messageLength;
+    local limits = DialUpComms.commLimits[DialUpComms.sharedLimits[channel] or channel];
+    if limits == nil then error('Invalid channel: ' .. channel); end;
+    return limits.messageLength;
 end;
 
 --the remaining parts are useless if one of them cannot be delivered
 ---@param messageID string
 function DialUpComms.DropPackage(messageID)
     local package = DialUpComms.OutgoingPackages[messageID];
-    if not package then return; end;
+    if package == nil then return; end;
     DialUpComms.OutgoingPackages[messageID] = nil;
+    if package.sentParts > 0 and DialUpComms.messageExpiry[messageID] == nil then refreshExpiry(messageID); end;
+    if package.sentParts == package.parts and package.resendTimes == nil then return; end;
 
     local limitType = DialUpComms.sharedLimits[package.channel] or package.channel;
-    for _, queueTable in pairs(DialUpComms.queues) do
-        local queue = queueTable[limitType];
-        for i = #queue, 1, -1 do
-            local queued = queue[i];
-            --responses start with the id of somebody else's package
-            if queued.prefix ~= DialUpComms.ResponsePrefix and queued.target == package.target and string.sub(queued.message, 1, DialUpComms.MessageIdLength) == messageID then table.remove(queue, i); end;
-        end;
-    end;
+    removeQueuedParts(limitType, messageID, package.target, false);
 end;
 
 ---@param prefix string
@@ -684,7 +771,7 @@ end;
 ---@param messageID string
 function DialUpComms.FallbackToWhisper(messageID)
     local package = DialUpComms.OutgoingPackages[messageID];
-    if not package or package.channel ~= 'BNET' or not package.message then return; end;
+    if package == nil or package.channel ~= 'BNET' or package.message == nil then return; end;
     DialUpComms.DropPackage(messageID);
 
     DialUpComms:SendCommMessage(package.prefix, package.message, 'WHISPER', package.target, package.priority, package.callbackFunction, package.callbackArgument, package.statusCallback);
@@ -703,6 +790,24 @@ local throttledSendResults = {
     [Enum.SendAddonMessageResult.ChannelThrottle] = 'ChannelThrottle',
 };
 
+---@param prefix string
+---@param message string
+local function recordSuccessfulSend(prefix, message)
+    if prefix == DialUpComms.ResponsePrefix then return; end;
+    local id = string.sub(message, 1, DialUpComms.MessageIdLength);
+    local package = DialUpComms.OutgoingPackages[id];
+    if package == nil then return; end;
+    --Retransmissions must not advance the count of original parts sent.
+    if package.partTable[package.sentParts + 1] == message then
+        package.sentParts = package.sentParts + 1;
+    end;
+    if package.sentParts ~= package.parts then return; end;
+    refreshExpiry(id);
+    if package.parts == 1 and package.statusCallback == nil then
+        DialUpComms.OutgoingPackages[id] = nil;
+    end;
+end;
+
 ---@param incomingPrefix string
 ---@param message string
 ---@param channel string
@@ -720,12 +825,16 @@ function DialUpComms.SendMessageInternal(incomingPrefix, message, channel, targe
     else
         prefix = DialUpComms.Prefix .. prefixIndex;
     end;
-    debugPrint('Sending message with internal prefix', incomingPrefix, 'real prefix:', prefix, 'channel', channel, channel == 'WHISPER' and target or '');
+    debugPrint('Sending message with internal prefix', incomingPrefix, 'real prefix:', prefix, 'channel', channel, channel == 'WHISPER' and (target or '') or '');
 
     local response;
     if channel == 'BNET' then
-        local gameId = target and DialUpComms.GetBNETGameIDForTarget(target); -- tf do we do if gameId isn't available here
-        if gameId then response = C_BattleNet.SendGameData(gameId, prefix, message); end;
+        local gameId = target and DialUpComms.GetBNETGameIDForTarget(target);
+        if gameId == nil then
+            DialUpComms.FallbackToWhisper(string.sub(message, 1, DialUpComms.MessageIdLength));
+            return;
+        end;
+        response = C_BattleNet.SendGameData(gameId, prefix, message);
     else
         response = C_ChatInfo.SendAddonMessage(prefix, message, channel, target);
     end;
@@ -734,14 +843,14 @@ function DialUpComms.SendMessageInternal(incomingPrefix, message, channel, targe
 
         --these should never happen
         local fatalError = fatalSendResults[response];
-        if fatalError then
+        if fatalError ~= nil then
             geterrorhandler()(string.format('DialUpComms: message dropped: %s (prefix %s, channel %s)', fatalError, prefix, channel));
             DialUpComms.DropPackageOfMessage(incomingPrefix, message);
             return;
         end;
 
         local throttleError = throttledSendResults[response];
-        if throttleError then
+        if throttleError ~= nil then
             geterrorhandler()(string.format('DialUpComms: message throttled, retrying: %s (prefix %s, channel %s)', throttleError, prefix, channel));
         elseif channel == 'BNET' and response ~= Enum.SendAddonMessageResult.AddOnMessageLockdown then --don't bother with bnet again
             DialUpComms.FallbackToWhisper(string.sub(message, 1, DialUpComms.MessageIdLength));
@@ -753,7 +862,7 @@ function DialUpComms.SendMessageInternal(incomingPrefix, message, channel, targe
         end;
 
         --throttles and lockdowns clear up on their own, anything else might be permanent
-        if not throttleError and response ~= Enum.SendAddonMessageResult.AddOnMessageLockdown then
+        if throttleError == nil and response ~= Enum.SendAddonMessageResult.AddOnMessageLockdown then
             attempts = (attempts or 0) + 1;
             if attempts > DialUpComms.Retries then
                 geterrorhandler()(string.format('DialUpComms: message dropped after %d retries: response %s (prefix %s, channel %s)', DialUpComms.Retries, tostring(response), prefix, channel));
@@ -766,7 +875,9 @@ function DialUpComms.SendMessageInternal(incomingPrefix, message, channel, targe
         local limitType = DialUpComms.sharedLimits[channel] or channel;
         DialUpComms.retryTimes[limitType] = GetTime() + DialUpComms.FailedSendDelay;
         --goes to the front so that a header can't end up behind its own parts
-        table.insert(DialUpComms.queues.URGENT[limitType], 1, {
+        local queue = DialUpComms.queues.URGENT[limitType];
+        queue.first = queue.first - 1;
+        queue[queue.first] = {
             prefix = incomingPrefix,
             message = message,
             channel = channel,
@@ -776,11 +887,11 @@ function DialUpComms.SendMessageInternal(incomingPrefix, message, channel, targe
             bytesSent = bytesSent,
             totalAmountOfBytesToSend = totalAmountOfBytesToSend,
             attempts = attempts,
-        });
-        DialUpComms.ScheduleUpdate(limitType);
+        };
         return;
     end;
-    if callbackFunction then securecallfunction(callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend); end;
+    recordSuccessfulSend(incomingPrefix, message);
+    if callbackFunction ~= nil then securecallfunction(callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend); end;
 end;
 
 ---@param queuedMessage DialUpComms.QueuedMessage
@@ -798,82 +909,89 @@ local function sendQueuedMessage(queuedMessage)
     );
 end;
 
----@param channel string
----@return DialUpComms.QueuedMessage?
-local function popQueuedMessage(channel)
-    for _, prio in ipairs(DialUpComms.queueTypes) do
-        local queue = DialUpComms.queues[prio][channel];
-        if queue[1] then return table.remove(queue, 1); end;
-    end;
-    return nil;
+local wakeAt = math.huge;
+local running = false;
+
+local function wake()
+    DialUpComms.queueTimer = nil;
+    wakeAt = math.huge;
+    DialUpComms.UpdateQueueState();
 end;
 
----@param channel string
-function DialUpComms.UpdateQueueState(channel)
-    while DialUpComms.hasQueuedMessages(channel) do
-        if not DialUpComms.canSendMessageInChannel(channel) then
-            DialUpComms.ScheduleUpdate(channel);
-            return;
+--All send queues share the earliest deadline. Idle or locked queues need no timer.
+function DialUpComms.ScheduleUpdate()
+    if running then return; end;
+    local at = math.huge;
+    if DialUpComms.AddonCommsCurrentlyAllowed() then
+        local globalCD = DialUpComms.getGlobalCD();
+        for channel in pairs(DialUpComms.commLimits) do
+            if DialUpComms.hasQueuedMessages(channel) then
+                at = min(at, max(globalCD, DialUpComms.getGlobalCDForChannel(channel)));
+            end;
         end;
-        --remove before sending and route errors to the errorhandler so that a bad message can't stall the queue
-        local queuedMessage = popQueuedMessage(channel);
-        if queuedMessage then securecallfunction(sendQueuedMessage, queuedMessage); end;
+    end;
+    if at == wakeAt then return; end;
+    if DialUpComms.queueTimer ~= nil then DialUpComms.queueTimer:Cancel(); end;
+    wakeAt = at;
+    DialUpComms.queueTimer = nil;
+    if at ~= math.huge then
+        DialUpComms.queueTimer = C_Timer.NewTimer(max(0, at - GetTime()), wake);
     end;
 end;
 
----@param channel string
-function DialUpComms.ScheduleUpdate(channel)
-    if not DialUpComms.AddonCommsCurrentlyAllowed() then
-        debugPrint('Did not schedule update due to chat restriction', channel);
-        return;
-    end;
-    if DialUpComms.timers[channel] then
-        --debugPrint('Did not schedule update due to timer already existing. Channel', channel);
-        return;
-    end;
+--Each shared limit gets one turn per round at each priority. A channel on
+--cooldown must never hold up a ready channel, even at a lower priority.
+local channels = {};
+for channel in pairs(DialUpComms.commLimits) do channels[#channels + 1] = channel; end;
+---@type table<string, number>
+local lastChannel = {};
 
-    local channelAvailableTime = math.max(DialUpComms.getGlobalCDForChannel(channel), DialUpComms.getGlobalCD());
+---@return DialUpComms.QueuedMessage?
+local function popReadyMessage()
     local now = GetTime();
-    local timeUntilAvailable = math.max(channelAvailableTime - now, 0);
-    DialUpComms.timers[channel] = C_Timer.NewTimer(timeUntilAvailable, function()
-        DialUpComms.timers[channel] = nil;
-        DialUpComms.UpdateQueueState(channel);
-    end);
-    debugPrint('Scheduled update happening in', timeUntilAvailable, 'seconds', 'channel', channel);
+    if DialUpComms.getGlobalCD() > now then return nil; end;
+    for _, priority in ipairs(DialUpComms.queueTypes) do
+        local queues = DialUpComms.queues[priority];
+        local start = lastChannel[priority] or 0;
+        for offset = 1, #channels do
+            local index = (start + offset - 1) % #channels + 1;
+            local channel = channels[index];
+            local queue = queues[channel];
+            if queue.first <= queue.last and DialUpComms.getGlobalCDForChannel(channel) <= now then
+                lastChannel[priority] = index;
+                local message = queue[queue.first];
+                queue[queue.first] = nil;
+                queue.first = queue.first + 1;
+                if queue.first > queue.last then queue.first, queue.last = 1, 0; end;
+                return message;
+            end;
+        end;
+    end;
 end;
 
----@param prefix string
----@param message string
----@param channel string
----@param target string?
----@param priority string
----@param callbackFunction? function
----@param callbackArgument? DialUpComms.CallbackArgument
----@param bytesSent? number
----@param totalAmountOfBytesToSend? number
-function DialUpComms:QueueMessage(prefix, message, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend)
-    local channelQueue = DialUpComms.sharedLimits[channel] or channel;
-    local queue = DialUpComms.queues[priority][channelQueue];
-    queue[#queue+1] = {
-        prefix = prefix,
-        message = message,
-        channel = channel,
-        target = target,
-        callbackFunction = callbackFunction,
-        callbackArgument = callbackArgument,
-        bytesSent = bytesSent,
-        totalAmountOfBytesToSend = totalAmountOfBytesToSend,
-    };
-    --debugPrint('Queueing message for prefix', prefix, 'prio', priority, 'channel', channel, '. Current queue length', #queue);
-    DialUpComms.ScheduleUpdate(channelQueue);
+function DialUpComms.UpdateQueueState()
+    --Sending can enqueue more work through callbacks, retries or Battle.net fallback.
+    if running then return; end;
+    running = true;
+    while DialUpComms.AddonCommsCurrentlyAllowed() do
+        local message = popReadyMessage();
+        if message ~= nil then
+            securecallfunction(sendQueuedMessage, message);
+        else
+            break;
+        end;
+    end;
+    running = false;
+    DialUpComms.ScheduleUpdate();
 end;
 
 ---@param channel string
 ---@return boolean
 function DialUpComms.hasQueuedMessages(channel)
-    local channelQueue = DialUpComms.sharedLimits[channel] or channel;
-    for _, queueTable in pairs(DialUpComms.queues) do
-        if queueTable[channelQueue][1] then return true; end;
+    local limitType = DialUpComms.sharedLimits[channel] or channel;
+    for _, queues in pairs(DialUpComms.queues) do
+        local queue = queues[limitType];
+        if queue ~= nil and queue.first <= queue.last then return true; end;
     end;
     return false;
 end;
@@ -888,80 +1006,71 @@ end;
 ---@param bytesSent? number
 ---@param totalAmountOfBytesToSend? number
 function DialUpComms:SendOrQueueMessage(prefix, message, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend)
-    --don't let new messages skip ahead of queued ones
-    if DialUpComms.hasQueuedMessages(channel) or not DialUpComms.canSendMessageInChannel(channel) then
-        DialUpComms:QueueMessage(prefix, message, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend);
-        return;
+    local limitType = DialUpComms.sharedLimits[channel] or channel;
+    local queues = DialUpComms.queues[priority];
+    if queues == nil then error('Invalid priority: ' .. priority); end;
+    local queue = queues[limitType];
+    if queue == nil then error('Invalid channel: ' .. channel); end;
+    queue.last = queue.last + 1;
+    queue[queue.last] = {
+        prefix = prefix,
+        message = message,
+        channel = channel,
+        target = target,
+        callbackFunction = callbackFunction,
+        callbackArgument = callbackArgument,
+        bytesSent = bytesSent,
+        totalAmountOfBytesToSend = totalAmountOfBytesToSend,
+    };
+    --Appending behind an existing head cannot change the next wakeup.
+    if running or queue.first ~= queue.last then return; end;
+    if DialUpComms.canSendMessageInChannel(limitType) then
+        DialUpComms.UpdateQueueState();
+    else
+        DialUpComms.ScheduleUpdate();
     end;
-    DialUpComms.SendMessageInternal(prefix, message, channel, target, callbackFunction, callbackArgument, bytesSent, totalAmountOfBytesToSend);
 end;
 
----@param accountInfo BNetGameAccountInfo?
----@return string? name
----@return string? realm
-local function getCharacterNameFromAccountInfo(accountInfo)
-    if not accountInfo then return nil, nil; end;
-    --regionID can be missing despite its annotation
-    ---@diagnostic disable-next-line: redundant-condition
-    if not accountInfo.regionID then return nil, nil; end;
-    local matchesMyRegion = accountInfo.regionID == DialUpComms.CurrentRegion;
-    if not matchesMyRegion then return nil, nil; end;
-    --friends on classic can have the same name
-    if accountInfo.wowProjectID and accountInfo.wowProjectID ~= WOW_PROJECT_ID then return nil, nil; end;
-    local name = accountInfo.characterName;
-    local realm = accountInfo.realmName;
-    return name, realm;
-end;
-
---the cached game account might be on a different character by now
----@param target string
-local function clearStaleBNETCache(target)
-    local gameID = DialUpComms.NameToBnetGameID[target];
-    local accountInfo = gameID and C_BattleNet.GetGameAccountInfoByID(gameID);
-    local name = accountInfo and accountInfo.characterName;
-    --name isn't available if they appear offline, keep the cached id in that case
-    if name and name ~= '' and name ~= string.match(target, '^[^-]+') then DialUpComms.NameToBnetGameID[target] = nil; end;
+---@param accountInfo BNetGameAccountInfo
+---@param key string
+---@return boolean
+local function matchesCharacter(accountInfo, key)
+    if accountInfo.regionID ~= DialUpComms.CurrentRegion then return false; end;
+    if accountInfo.wowProjectID ~= nil and accountInfo.wowProjectID ~= WOW_PROJECT_ID then return false; end;
+    local name, realm = accountInfo.characterName, accountInfo.realmName;
+    if name == nil or name == '' or realm == nil or realm == '' then return false; end;
+    return characterKey(name .. '-' .. realm) == key;
 end;
 
 ---@param target string
+---@param key string
 ---@return BNetGameAccountInfo?
-local function getBNETInfoForTarget(target)
-    clearStaleBNETCache(target);
-    if DialUpComms.NameToBnetGameID[target] then
-        local accountInfo = C_BattleNet.GetGameAccountInfoByID(DialUpComms.NameToBnetGameID[target]);
-
-        if accountInfo then
-            debugPrint('found bnetInfo for', target, 'via cached id');
-            return accountInfo;
+local function getBNETInfoForTarget(target, key)
+    local cachedID = DialUpComms.NameToBnetGameID[key];
+    if cachedID ~= nil then
+        local info = C_BattleNet.GetGameAccountInfoByID(cachedID);
+        if info ~= nil and matchesCharacter(info, key) then return info; end;
+        --Keep the last known ID when a friend appears offline, but discard a visible character switch.
+        if info ~= nil and info.characterName ~= nil and info.characterName ~= '' then
+            DialUpComms.NameToBnetGameID[key] = nil;
         end;
     end;
+
     local unitGUID = UnitGUID(target);
-    if unitGUID and not issecretvalue(unitGUID) then
-        local accountInfo = C_BattleNet.GetGameAccountInfoByGUID(unitGUID);
-
-        if accountInfo then
-            DialUpComms.NameToBnetGameID[target] = accountInfo.gameAccountID;
-            debugPrint('found bnetInfo for', target, 'via GUID');
-            return accountInfo;
+    if not issecretvalue(unitGUID) and unitGUID ~= nil then
+        local info = C_BattleNet.GetGameAccountInfoByGUID(unitGUID);
+        if info ~= nil and matchesCharacter(info, key) then
+            DialUpComms.NameToBnetGameID[key] = info.gameAccountID;
+            return info;
         end;
     end;
 
-    local myRealm = DialUpComms.CurrentRealm or '';
     for friendIndex = 1, BNGetNumFriends() do
-        local accIndexes = C_BattleNet.GetFriendNumGameAccounts(friendIndex);
-        for accountIndex = 1, accIndexes do
-            local accountInfo = C_BattleNet.GetFriendGameAccountInfo(friendIndex, accountIndex);
-
-            local name, realm = getCharacterNameFromAccountInfo(accountInfo);
-            if accountInfo and name then
-                --realmName can be missing despite its annotation
-                ---@diagnostic disable-next-line: redundant-or
-                local realmIncludedName = string.format('%s-%s', name, realm or myRealm);
-                if target == realmIncludedName or target == name then
-                    DialUpComms.NameToBnetGameID[realmIncludedName] = accountInfo.gameAccountID;
-                    DialUpComms.NameToBnetGameID[name] = accountInfo.gameAccountID;
-                    return accountInfo;
-                end;
+        for accountIndex = 1, C_BattleNet.GetFriendNumGameAccounts(friendIndex) do
+            local info = C_BattleNet.GetFriendGameAccountInfo(friendIndex, accountIndex);
+            if info ~= nil and matchesCharacter(info, key) then
+                DialUpComms.NameToBnetGameID[key] = info.gameAccountID;
+                return info;
             end;
         end;
     end;
@@ -970,20 +1079,18 @@ end;
 ---@param target string
 ---@return number?
 function DialUpComms.GetBNETGameIDForTarget(target)
-    clearStaleBNETCache(target);
-    if DialUpComms.NameToBnetGameID[target] then return DialUpComms.NameToBnetGameID[target]; end;
-    local accountInfo = getBNETInfoForTarget(target);
-    if not accountInfo then return nil; end;
-    return accountInfo.gameAccountID;
+    local key = characterKey(target);
+    local info = getBNETInfoForTarget(target, key);
+    if info ~= nil then return info.gameAccountID; end;
+    return DialUpComms.NameToBnetGameID[key];
 end;
 
---we cannot cache this one since we need to know if the receiver is online
 ---@param target string
 ---@return boolean
 --public API
 ---@diagnostic disable-next-line: unused-function
 function DialUpComms.CanSendToTargetViaBNET(target)
-    return getBNETInfoForTarget(target) and true or false;
+    return getBNETInfoForTarget(target, characterKey(target)) ~= nil;
 end;
 
 ---@param prefix string?
@@ -997,25 +1104,25 @@ end;
 ---@return string?
 function DialUpComms.IsMessageValid(prefix, message, channel, target, priority, callbackFunction, callbackArgument, statusCallback)
     if issecretvalue(message) then return 'Message is secret'; end;
-    if not prefix then return 'Prefix missing'; end;
-    if not message then return 'Message missing'; end;
-    if not channel then return 'Channel missing'; end;
-    if string.find(prefix, ':', 1, true) then return 'Prefix cannot contain a colon'; end;
-    if priority == 'LOWEST' or not DialUpComms.queues[priority] then return string.format('Invalid priority: %s', priority); end;
+    if prefix == nil then return 'Prefix missing'; end;
+    if message == nil then return 'Message missing'; end;
+    if channel == nil then return 'Channel missing'; end;
+    if string.find(prefix, ':', 1, true) ~= nil then return 'Prefix cannot contain a colon'; end;
+    if priority == 'LOWEST' or DialUpComms.queues[priority] == nil then return string.format('Invalid priority: %s', priority); end;
 
     --GROUP is only used internally, it's not an actual chat type
-    if channel == 'GROUP' or (not DialUpComms.commLimits[channel] and not DialUpComms.sharedLimits[channel]) then return string.format('Invalid channel: %s', channel); end;
+    if channel == 'GROUP' or (DialUpComms.commLimits[channel] == nil and DialUpComms.sharedLimits[channel] == nil) then return string.format('Invalid channel: %s', channel); end;
 
-    if statusCallback and type(statusCallback) ~= 'function' then return 'statusCallback is not a function'; end;
+    if statusCallback ~= nil and type(statusCallback) ~= 'function' then return 'statusCallback is not a function'; end;
 
-    if callbackFunction and type(callbackFunction) ~= 'function' then return 'callbackFunction is not a function'; end;
+    if callbackFunction ~= nil and type(callbackFunction) ~= 'function' then return 'callbackFunction is not a function'; end;
 
     if channel == 'WHISPER' or channel == 'BNET' then
         if issecretvalue(target) then return string.format('%s target is secret', channel); end;
-        if not target then return string.format('No %s target', channel); end;
+        if target == nil then return string.format('No %s target', channel); end;
     end;
 
-    if channel == 'BNET' and not DialUpComms.PlayerNameFull then return 'BNET is not available until the player has logged in'; end;
+    if channel == 'BNET' and DialUpComms.PlayerNameFull == nil then return 'BNET is not available until the player has logged in'; end;
 end;
 
 ---@param prefix string
@@ -1034,18 +1141,18 @@ function DialUpComms:SendCommMessage(prefix, message, channel, target, priority,
     --end;
 
     local errorMessage = DialUpComms.IsMessageValid(prefix, message, channel, target, priority, callbackFunction, callbackArgument, statusCallback);
-    if errorMessage then error(errorMessage); end;
+    if errorMessage ~= nil then error(errorMessage); end;
 
     local messageID = DialUpComms.GenerateUniqueID();
     local fullMessage = message;
     local totalMessageLength = #message;
-    local headerLength = DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength + #prefix + 1; --we're separating prefix and first message with a semicolon
+    local senderField = '';
+    if channel == 'BNET' and DialUpComms.PlayerNameFull ~= nil then
+        senderField = DialUpComms.PlayerNameFull .. ':';
+    end;
+    local headerLength = DialUpComms.MessageIdLength + DialUpComms.PartNumberMessageLength + #prefix + 1 + #senderField;
     local maxLength = DialUpComms.getMaxMessageLengthForChannel(channel);
     local spaceInHeader = maxLength - headerLength;
-
-    if channel == 'BNET' and DialUpComms.PlayerNameFull then
-        spaceInHeader = spaceInHeader - (#DialUpComms.PlayerNameFull + 1); --need to provide character name in bnet messages
-    end;
 
     if spaceInHeader < 0 then error('Prefix is too long'); end;
 
@@ -1062,16 +1169,9 @@ function DialUpComms:SendCommMessage(prefix, message, channel, target, priority,
 
     if #partsEncoded > DialUpComms.PartNumberMessageLength then error('Message is too long'); end;
 
-    local headerPrio = (parts == 1 or priority == 'URGENT') and priority or 'ALERT'; --header must never be sent after the other parts
-
     debugPrint('Outgoing message via prefix', prefix, 'length:', totalMessageLength, 'parts:', parts);
 
-    local headerMessage;
-    if channel == 'BNET' then
-        headerMessage = string.format('%s%s%s:%s:%s', messageID, partsEncoded, prefix, DialUpComms.PlayerNameFull, partToSendWithHeader);
-    else
-        headerMessage = string.format('%s%s%s:%s', messageID, partsEncoded, prefix, partToSendWithHeader);
-    end;
+    local headerMessage = messageID .. partsEncoded .. prefix .. ':' .. senderField .. partToSendWithHeader;
     ---@type DialUpComms.OutgoingPackage
     local package = {
         id = messageID,
@@ -1079,7 +1179,7 @@ function DialUpComms:SendCommMessage(prefix, message, channel, target, priority,
         target = target,
         channel = channel,
         prefix = prefix,
-        startTime = GetTime(),
+        sentParts = 0,
         confirmedReceivers = {},
         parts = parts,
         statusCallback = statusCallback,
@@ -1089,24 +1189,11 @@ function DialUpComms:SendCommMessage(prefix, message, channel, target, priority,
         callbackFunction = callbackFunction,
         callbackArgument = callbackArgument,
     };
-    --single part messages are never resent, so there's no need to keep track of them unless someone's interested in the response
-    if parts > 1 or statusCallback or channel == 'BNET' then
-        DialUpComms.OutgoingPackages[messageID] = package;
+    --Even single-part messages need a unique ID while they wait in the queue.
+    DialUpComms.OutgoingPackages[messageID] = package;
 
-        local timeout = DialUpComms.RetryInterval * (DialUpComms.Retries + 1);
-        local function clearPackage()
-            if DialUpComms.OutgoingPackages[messageID] ~= package then return; end;
-            if not DialUpComms.AddonCommsCurrentlyAllowed() or GetTime() - (package.lastActivity or package.startTime) < timeout or DialUpComms.doesMessageExistInQueue(package.partTable[parts], channel, target) then
-                C_Timer.After(timeout, clearPackage);
-                return;
-            end;
-            DialUpComms.OutgoingPackages[messageID] = nil;
-            debugPrint('Clearing', messageID, 'due to timeout');
-        end;
-        C_Timer.After(timeout, clearPackage);
-    end;
-
-    DialUpComms:SendOrQueueMessage(DialUpComms.HeaderPrefix, headerMessage, channel, target, headerPrio, callbackFunction, callbackArgument, bytesSent, totalMessageLength);
+    --FIFO within a priority keeps the header ahead of its parts without promoting bulk traffic.
+    DialUpComms:SendOrQueueMessage(DialUpComms.HeaderPrefix, headerMessage, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalMessageLength);
 
     local cursor = 0;
     local textLengthPerMessage = maxLength - #messageID - #partsEncoded;
@@ -1122,19 +1209,33 @@ function DialUpComms:SendCommMessage(prefix, message, channel, target, priority,
         package.partTable[partNumber] = messageToSend;
 
         bytesSent = bytesSent + #messagePart;
-        DialUpComms:SendOrQueueMessage(prefix, messageToSend, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalMessageLength);
+        DialUpComms:SendOrQueueMessage(DialUpComms.Prefix, messageToSend, channel, target, priority, callbackFunction, callbackArgument, bytesSent, totalMessageLength);
     end;
 end;
 
 function DialUpComms.setupQueues()
-    ---@diagnostic disable-next-line: redundant-or
-    DialUpComms.timers = DialUpComms.timers or {};
+    --Take over queued work from an older embedded copy.
+    if DialUpComms.queueTimer ~= nil then
+        DialUpComms.queueTimer:Cancel();
+        DialUpComms.queueTimer = nil;
+    end;
+    if DialUpComms.timers ~= nil then
+        for _, timer in pairs(DialUpComms.timers) do timer:Cancel(); end;
+        DialUpComms.timers = nil;
+    end;
+
     ---@diagnostic disable-next-line: redundant-or
     DialUpComms.queues = DialUpComms.queues or {};
-    for i, queueName in ipairs(DialUpComms.queueTypes) do
-        DialUpComms.queues[queueName] = DialUpComms.queues[queueName] or {};
-        for limitGroup in pairs(DialUpComms.commLimits) do
-            DialUpComms.queues[queueName][limitGroup] = DialUpComms.queues[queueName][limitGroup] or {};
+    for _, priority in ipairs(DialUpComms.queueTypes) do
+        local queues = DialUpComms.queues[priority] or {};
+        DialUpComms.queues[priority] = queues;
+        for _, channel in ipairs(channels) do
+            local queue = queues[channel];
+            if queue == nil then
+                queues[channel] = {first = 1, last = 0};
+            elseif oldMinor ~= nil and oldMinor < 15 then
+                queue.first, queue.last = 1, #queue;
+            end;
         end;
     end;
 end;
@@ -1148,6 +1249,35 @@ function DialUpComms:RegisterComm(prefix, func)
     table.insert(DialUpComms.internallyRegisteredPrefixes[prefix], func);
 end;
 
+---Remove all callbacks for a prefix, or all registrations of the given callback.
+---@param prefix string
+---@param func? function
+---@return boolean removed
+--public API
+---@diagnostic disable-next-line: unused-function
+function DialUpComms:UnregisterComm(prefix, func)
+    local callbacks = DialUpComms.internallyRegisteredPrefixes[prefix];
+    if callbacks == nil then return false; end;
+    if func ~= nil then
+        --A callback can unregister itself while AddNewPart is iterating this list.
+        local remaining = {};
+        for _, callback in ipairs(callbacks) do
+            if callback ~= func then remaining[#remaining + 1] = callback; end;
+        end;
+        if #remaining == #callbacks then return false; end;
+        if #remaining > 0 then
+            DialUpComms.internallyRegisteredPrefixes[prefix] = remaining;
+            return true;
+        end;
+    end;
+
+    DialUpComms.internallyRegisteredPrefixes[prefix] = nil;
+    for _, pack in pairs(DialUpComms.IncomingPackages) do
+        if pack.prefix == prefix then discardIncomingPackage(pack); end;
+    end;
+    return true;
+end;
+
 DialUpComms.init();
 
 DialUpComms.strchar = {};
@@ -1157,6 +1287,7 @@ for i = 2, 255 do
     local symbol = string.char(i);
     DialUpComms.strchar[i - 2] = symbol;
 end;
+local zeroDigit = DialUpComms.strchar[0];
 
 DialUpComms.strbyte = {};
 for i, symbol in pairs(DialUpComms.strchar) do
@@ -1171,7 +1302,7 @@ function DialUpComms:DecodeNumber(number)
     for i = 1, #number do
         local char = number:sub(i, i);
         local value = DialUpComms.strbyte[char];
-        if not value then return 0; end; --malformed
+        if value == nil then return 0; end; --malformed
 
         result = result * 254 + value;
     end;
@@ -1198,27 +1329,28 @@ end;
 function DialUpComms:EncodeParts(number)
     local encoded = DialUpComms:EncodeNumber(number);
     while #encoded < DialUpComms.PartNumberMessageLength do
-        encoded = DialUpComms.strchar[0] .. encoded;
+        encoded = zeroDigit .. encoded;
     end;
     return encoded;
 end;
 
 ---@return string
 function DialUpComms.GenerateUniqueID()
-    local ret;
-    repeat
-        ret = DialUpComms:EncodeNumber(math.random(0, 254 ^ DialUpComms.MessageIdLength - 1));
+    local count = 254 ^ DialUpComms.MessageIdLength;
+    local start = math.random(0, count - 1);
+    for offset = 0, count - 1 do
+        local ret = DialUpComms:EncodeNumber((start + offset) % count);
         while #ret < DialUpComms.MessageIdLength do
-            ret = DialUpComms.strchar[0] .. ret;
+            ret = zeroDigit .. ret;
         end;
-    until not DialUpComms.OutgoingPackages[ret];
-    return ret;
+        if DialUpComms.OutgoingPackages[ret] == nil and DialUpComms.messageExpiry[ret] == nil then return ret; end;
+    end;
+    error('DialUpComms: no free message IDs');
 end;
 
 ---@return boolean
 function DialUpComms.AddonCommsCurrentlyAllowed()
-    if not DialUpComms.CommsAreHooked then return false; end;
-    return not DialUpComms.ChatIsRestricted;
+    return DialUpComms.CommsAreHooked == true and not DialUpComms.ChatIsRestricted;
 end;
 
 ---@param name string
@@ -1231,4 +1363,4 @@ function DialUpComms.UnitIsPlayer(name)
 end;
 
 --loaded on demand or upgraded mid session, PLAYER_ENTERING_WORLD won't fire until the next loading screen
-if IsLoggedIn() and GetNormalizedRealmName() then DialUpComms.OnLogin(); end;
+if IsLoggedIn() then DialUpComms.OnLogin(); end;
